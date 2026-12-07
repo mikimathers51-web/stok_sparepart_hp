@@ -1,192 +1,187 @@
-# Build APK (+ Windows EXE) dari file ZIP di repo.
-# Cara pakai:
-# 1. Buat repo kosong di GitHub
-# 2. Upload file ZIP proyek (nama mengandung "stok" atau "sparepart", atau stok_sparepart_hp.zip)
-# 3. Upload juga file workflow ini ke: .github/workflows/build-from-zip.yml
-#    (bisa lewat "Add file → Create new file" lalu tempel isinya)
-# 4. Actions → "Build from ZIP" → Run workflow
-#
-# Tidak perlu ekstrak ZIP di komputer/HP.
-
-name: Build from ZIP
+name: Build Stok Sparepart HP from ZIP
 
 on:
   workflow_dispatch:
-    inputs:
-      zip_name:
-        description: 'Nama file ZIP (kosongkan = deteksi otomatis)'
-        required: false
-        default: ''
-      build_windows:
-        description: 'Build Windows EXE juga?'
-        type: boolean
-        default: false
   push:
     paths:
       - '*.zip'
       - '**/*.zip'
       - '.github/workflows/build-from-zip.yml'
 
+permissions:
+  contents: read
+
+concurrency:
+  group: build-from-zip-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   FLUTTER_VERSION: '3.27.1'
 
 jobs:
   prepare:
-    name: Unzip project
+    name: Extract Flutter project (including nested ZIP)
     runs-on: ubuntu-latest
-    outputs:
-      project_dir: ${{ steps.find.outputs.project_dir }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find and extract ZIP
-        id: find
+      - name: Find ZIP and recursively extract project
+        shell: bash
         run: |
-          set -e
-          echo "== File di root repo =="
-          ls -la
-
-          ZIP=""
-          # 1) Input manual
-          if [ -n "${{ github.event.inputs.zip_name }}" ]; then
-            ZIP="${{ github.event.inputs.zip_name }}"
-          fi
-
-          # 2) Nama yang umum
-          if [ -z "$ZIP" ]; then
-            for c in stok_sparepart_hp.zip stok-sparepart-hp.zip project.zip app.zip; do
-              if [ -f "$c" ]; then ZIP="$c"; break; fi
-            done
-          fi
-
-          # 3) ZIP mana pun di root yang namanya mengandung stok/sparepart/flutter
-          if [ -z "$ZIP" ]; then
-            ZIP=$(ls -1 *.zip 2>/dev/null | head -1 || true)
-          fi
-          if [ -z "$ZIP" ]; then
-            ZIP=$(find . -maxdepth 2 -type f -name '*.zip' | head -1 || true)
-          fi
-
-          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
-            echo "::error::Tidak ada file .zip di repo. Upload ZIP proyek dulu."
+          set -euo pipefail
+          ZIP_FILE="$(find . -maxdepth 2 -type f -iname '*.zip' ! -path './.git/*' | sort | head -n 1)"
+          if [[ -z "${ZIP_FILE:-}" ]]; then
+            echo '::error::Tidak ada file ZIP di repository.'
             exit 1
           fi
+          echo "Menggunakan: $ZIP_FILE"
+          mkdir -p _unpack
+          python3 - "$ZIP_FILE" <<'PY'
+          import os, sys, zipfile, shutil
+          from pathlib import Path
 
-          echo "Memakai ZIP: $ZIP"
-          rm -rf _extracted
-          mkdir -p _extracted
-          unzip -q "$ZIP" -d _extracted
+          source = Path(sys.argv[1]).resolve()
+          root = Path('_unpack').resolve()
+          root.mkdir(exist_ok=True)
+          queue = [(source, 0)]
+          extracted = set()
 
-          echo "== Isi ZIP =="
-          find _extracted -maxdepth 3 -type d | head -40
+          while queue:
+              archive, depth = queue.pop(0)
+              if depth > 5:
+                  raise SystemExit('Terlalu banyak ZIP bertingkat (maksimum 5).')
+              key = str(archive)
+              if key in extracted:
+                  continue
+              extracted.add(key)
+              with zipfile.ZipFile(archive) as zf:
+                  for info in zf.infolist():
+                      target = (root / info.filename).resolve()
+                      if root != target and root not in target.parents:
+                          raise SystemExit(f'Path ZIP tidak aman: {info.filename}')
+                  zf.extractall(root)
+              # Temukan ZIP yang ikut berada di dalam arsip hasil ekstraksi.
+              for nested in root.rglob('*.zip'):
+                  if str(nested.resolve()) not in extracted:
+                      queue.append((nested.resolve(), depth + 1))
 
-          # Cari folder yang berisi pubspec.yaml
-          PUB=$(find _extracted -type f -name pubspec.yaml | head -1 || true)
-          if [ -z "$PUB" ]; then
-            echo "::error::pubspec.yaml tidak ditemukan di dalam ZIP. Pastikan ZIP berisi proyek Flutter."
-            exit 1
-          fi
+          candidates = list(root.rglob('pubspec.yaml'))
+          if not candidates:
+              raise SystemExit('pubspec.yaml tidak ditemukan. ZIP harus berisi proyek Flutter.')
+          # Pilih pubspec paling dangkal agar folder proyek utama yang dipakai.
+          pubspec = min(candidates, key=lambda p: (len(p.relative_to(root).parts), str(p)))
+          project = pubspec.parent
+          output = Path('app')
+          if output.exists(): shutil.rmtree(output)
+          shutil.copytree(project, output, ignore=shutil.ignore_patterns('.dart_tool', 'build', '.git', '.flutter-plugins', '.flutter-plugins-dependencies'))
+          if not (output / 'pubspec.yaml').is_file():
+              raise SystemExit('Gagal menyiapkan folder proyek Flutter.')
+          print(f'Proyek Flutter ditemukan: {project}')
+          print('Isi folder app:', ', '.join(sorted(p.name for p in output.iterdir())))
+          PY
 
-          PROJECT_DIR=$(dirname "$PUB")
-          echo "Project dir: $PROJECT_DIR"
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-
-          # Salin ke path stabil agar job lain mudah dipakai
-          rm -rf workspace_app
-          mkdir -p workspace_app
-          # salin isi project ke workspace_app
-          cp -a "$PROJECT_DIR"/. workspace_app/
-
-          # pastikan ada
-          test -f workspace_app/pubspec.yaml
-          echo "Siap build."
-          ls workspace_app | head
-
-      - name: Upload extracted project
+      - name: Upload extracted Flutter project
         uses: actions/upload-artifact@v4
         with:
-          name: extracted-project
-          path: workspace_app
+          name: extracted-flutter-project
+          path: app/
           retention-days: 2
 
-  build-apk:
+  build-android:
     name: Build Android APK
     needs: prepare
     runs-on: ubuntu-latest
     steps:
-      - name: Download extracted project
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          name: extracted-project
+          name: extracted-flutter-project
           path: app
-
-      - name: Setup Java
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-
-      - name: Pub get
+      - name: Get dependencies
         working-directory: app
         run: flutter pub get
-
-      - name: Build APK release
+      - name: Build release APKs
         working-directory: app
         run: flutter build apk --release --split-per-abi
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: android-apk
+          name: android-apks
           path: app/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
           retention-days: 30
 
   build-windows:
-    name: Build Windows EXE
+    name: Build Windows EXE bundle
     needs: prepare
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_windows == true }}
     runs-on: windows-latest
     steps:
-      - name: Download extracted project
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          name: extracted-project
+          name: extracted-flutter-project
           path: app
-
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-
       - name: Enable Windows desktop
         run: flutter config --enable-windows-desktop
-
-      - name: Pub get
+      - name: Get dependencies
         working-directory: app
         run: flutter pub get
-
       - name: Build Windows
         working-directory: app
         run: flutter build windows --release
-
-      - name: Zip Release folder
+      - name: Package Windows release
         shell: pwsh
-        run: |
-          Compress-Archive -Path "app\build\windows\x64\runner\Release\*" -DestinationPath "windows-release.zip" -Force
-
-      - name: Upload Windows ZIP
-        uses: actions/upload-artifact@v4
+        run: Compress-Archive -Path 'app\build\windows\x64\runner\Release\*' -DestinationPath 'windows-release.zip' -Force
+      - uses: actions/upload-artifact@v4
         with:
-          name: windows-exe
+          name: windows-exe-bundle
           path: windows-release.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  build-linux:
+    name: Build Linux bundle
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: extracted-flutter-project
+          path: app
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Enable Linux desktop
+        run: flutter config --enable-linux-desktop
+      - name: Get dependencies
+        working-directory: app
+        run: flutter pub get
+      - name: Build Linux
+        working-directory: app
+        run: flutter build linux --release
+      - name: Package Linux release
+        run: tar -czf linux-release.tar.gz -C app/build/linux/x64/release/bundle .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-app-bundle
+          path: linux-release.tar.gz
+          if-no-files-found: error
           retention-days: 30
