@@ -4,15 +4,14 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - '*.zip'
-      - '**/*.zip'
+      - 'stok_sparepart_hp.zip'
       - '.github/workflows/build-from-zip.yml'
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-from-zip-${{ github.ref }}
+  group: build-stok-sparepart-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -20,68 +19,65 @@ env:
 
 jobs:
   prepare:
-    name: Extract Flutter project (including nested ZIP)
+    name: Extract Flutter project
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find ZIP and recursively extract project
+      - name: Extract ZIP and locate pubspec.yaml
         shell: bash
         run: |
           set -euo pipefail
-          ZIP_FILE="$(find . -maxdepth 2 -type f -iname '*.zip' ! -path './.git/*' | sort | head -n 1)"
-          if [[ -z "${ZIP_FILE:-}" ]]; then
-            echo '::error::Tidak ada file ZIP di repository.'
-            exit 1
-          fi
-          echo "Menggunakan: $ZIP_FILE"
-          mkdir -p _unpack
-          python3 - "$ZIP_FILE" <<'PY'
-          import os, sys, zipfile, shutil
+          test -f stok_sparepart_hp.zip || { echo "::error::File stok_sparepart_hp.zip tidak ditemukan di root repository."; exit 1; }
+          python3 - <<'PY'
+          import shutil, zipfile
           from pathlib import Path
 
-          source = Path(sys.argv[1]).resolve()
-          root = Path('_unpack').resolve()
+          root = Path("_source").resolve()
           root.mkdir(exist_ok=True)
-          queue = [(source, 0)]
-          extracted = set()
+          queue = [(Path("stok_sparepart_hp.zip").resolve(), 0)]
+          seen = set()
 
           while queue:
               archive, depth = queue.pop(0)
               if depth > 5:
-                  raise SystemExit('Terlalu banyak ZIP bertingkat (maksimum 5).')
-              key = str(archive)
-              if key in extracted:
+                  raise SystemExit("ZIP bertingkat melebihi batas 5 tingkat.")
+              if archive in seen:
                   continue
-              extracted.add(key)
-              with zipfile.ZipFile(archive) as zf:
-                  for info in zf.infolist():
-                      target = (root / info.filename).resolve()
-                      if root != target and root not in target.parents:
-                          raise SystemExit(f'Path ZIP tidak aman: {info.filename}')
-                  zf.extractall(root)
-              # Temukan ZIP yang ikut berada di dalam arsip hasil ekstraksi.
-              for nested in root.rglob('*.zip'):
-                  if str(nested.resolve()) not in extracted:
-                      queue.append((nested.resolve(), depth + 1))
+              seen.add(archive)
+              with zipfile.ZipFile(archive) as z:
+                  for item in z.infolist():
+                      target = (root / item.filename).resolve()
+                      if target != root and root not in target.parents:
+                          raise SystemExit(f"Path tidak aman di ZIP: {item.filename}")
+                  z.extractall(root)
+              queue.extend((p.resolve(), depth + 1) for p in root.rglob("*.zip") if p.resolve() not in seen)
 
-          candidates = list(root.rglob('pubspec.yaml'))
+          candidates = list(root.rglob("pubspec.yaml"))
           if not candidates:
-              raise SystemExit('pubspec.yaml tidak ditemukan. ZIP harus berisi proyek Flutter.')
-          # Pilih pubspec paling dangkal agar folder proyek utama yang dipakai.
+              raise SystemExit("pubspec.yaml tidak ditemukan. Pastikan ZIP berisi proyek Flutter.")
           pubspec = min(candidates, key=lambda p: (len(p.relative_to(root).parts), str(p)))
-          project = pubspec.parent
-          output = Path('app')
-          if output.exists(): shutil.rmtree(output)
-          shutil.copytree(project, output, ignore=shutil.ignore_patterns('.dart_tool', 'build', '.git', '.flutter-plugins', '.flutter-plugins-dependencies'))
-          if not (output / 'pubspec.yaml').is_file():
-              raise SystemExit('Gagal menyiapkan folder proyek Flutter.')
-          print(f'Proyek Flutter ditemukan: {project}')
-          print('Isi folder app:', ', '.join(sorted(p.name for p in output.iterdir())))
+          source = pubspec.parent
+          target = Path("app")
+          if target.exists():
+              shutil.rmtree(target)
+          shutil.copytree(
+              source, target,
+              ignore=shutil.ignore_patterns(
+                  ".git", ".dart_tool", "build", ".flutter-plugins",
+                  ".flutter-plugins-dependencies", "ephemeral"
+              )
+          )
+          # local.properties berisi path SDK lokal dan harus dibuat ulang oleh tooling.
+          local_properties = target / "android" / "local.properties"
+          if local_properties.exists():
+              local_properties.unlink()
+          print(f"Flutter project found: {source}")
+          print(f"Project files: {len([p for p in target.rglob('*') if p.is_file()])}")
           PY
 
-      - name: Upload extracted Flutter project
+      - name: Upload extracted project
         uses: actions/upload-artifact@v4
         with:
           name: extracted-flutter-project
@@ -89,7 +85,7 @@ jobs:
           retention-days: 2
 
   build-android:
-    name: Build Android APK
+    name: Build Android APKs
     needs: prepare
     runs-on: ubuntu-latest
     steps:
@@ -109,7 +105,11 @@ jobs:
       - name: Get dependencies
         working-directory: app
         run: flutter pub get
-      - name: Build release APKs
+      - name: Analyze Dart code
+        working-directory: app
+        run: flutter analyze --no-pub
+        continue-on-error: true
+      - name: Build split APKs
         working-directory: app
         run: flutter build apk --release --split-per-abi
       - uses: actions/upload-artifact@v4
@@ -120,34 +120,61 @@ jobs:
           retention-days: 30
 
   build-windows:
-    name: Build Windows EXE bundle
+    name: Build Windows EXE bundle (Visual Studio 2022)
     needs: prepare
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: extracted-flutter-project
           path: app
+      - uses: ilammy/msvc-dev-cmd@v1
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-      - name: Enable Windows desktop
-        run: flutter config --enable-windows-desktop
+      - name: Verify Visual Studio and CMake
+        shell: pwsh
+        run: |
+          flutter doctor -v
+          cmake --version
+          if (-not (Test-Path "C:\Program Files\Microsoft Visual Studio\2022")) {
+            Write-Error "Visual Studio 2022 tidak ditemukan pada runner."
+          }
+      - name: Enable Windows desktop and clean generated files
+        shell: pwsh
+        run: |
+          flutter config --enable-windows-desktop
+          Set-Location app
+          flutter clean
+          if (Test-Path "build\windows") { Remove-Item "build\windows" -Recurse -Force }
+          if (Test-Path "windows\flutter\ephemeral") { Remove-Item "windows\flutter\ephemeral" -Recurse -Force }
       - name: Get dependencies
         working-directory: app
         run: flutter pub get
-      - name: Build Windows
+      - name: Build Windows release
         working-directory: app
-        run: flutter build windows --release
+        run: flutter build windows --release -v
+      - name: Verify Windows output
+        shell: pwsh
+        run: |
+          $out = "app\build\windows\x64\runner\Release"
+          if (-not (Test-Path "$out\stok_sparepart_hp.exe")) {
+            Get-ChildItem "app\build\windows" -Recurse -ErrorAction SilentlyContinue
+            Write-Error "EXE tidak ditemukan pada $out"
+          }
+          if (-not (Test-Path "$out\data\flutter_assets")) {
+            Write-Error "Folder data/flutter_assets tidak ditemukan."
+          }
       - name: Package Windows release
         shell: pwsh
-        run: Compress-Archive -Path 'app\build\windows\x64\runner\Release\*' -DestinationPath 'windows-release.zip' -Force
+        run: |
+          Compress-Archive -Path 'app\build\windows\x64\runner\Release\*' -DestinationPath 'stok-sparepart-hp-windows-x64.zip' -Force
       - uses: actions/upload-artifact@v4
         with:
           name: windows-exe-bundle
-          path: windows-release.zip
+          path: stok-sparepart-hp-windows-x64.zip
           if-no-files-found: error
           retention-days: 30
 
@@ -174,14 +201,14 @@ jobs:
       - name: Get dependencies
         working-directory: app
         run: flutter pub get
-      - name: Build Linux
+      - name: Build Linux release
         working-directory: app
         run: flutter build linux --release
       - name: Package Linux release
-        run: tar -czf linux-release.tar.gz -C app/build/linux/x64/release/bundle .
+        run: tar -czf stok-sparepart-hp-linux-x64.tar.gz -C app/build/linux/x64/release/bundle .
       - uses: actions/upload-artifact@v4
         with:
           name: linux-app-bundle
-          path: linux-release.tar.gz
+          path: stok-sparepart-hp-linux-x64.tar.gz
           if-no-files-found: error
           retention-days: 30
